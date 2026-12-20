@@ -40,3 +40,5 @@ The store sends the payment amount, network, token, public recipient and random 
 A [1.03 USDSP browser payment](https://blockscan-test.stapleport.com/tx/0x730e529b522c784e4210ea17af53632929ba6ea1948bd8faa7b3ab842b5e49df) on CubeCart 6.8.7 returned `test_paid` after reload. The order stayed Pending with zero transaction records. Other sessions and modified links received HTTP 403. A separate local database fixture exercised order processing twice and produced one transaction. No mainnet payment was made.
 
 To rebuild the bundled page, run `npm ci && npm test && npm run build` in `ui/`. Package the `Stapleport/` directory from `modules/gateway/`. See LICENSE and THIRD_PARTY.txt.
+
+Need help with setup or a test payment? Use `/ask` in [Collect support on Discord](https://discord.gg/R2mCNM9GgT). Keep keys, checkout links and customer details private.
