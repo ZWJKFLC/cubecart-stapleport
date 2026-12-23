@@ -11,9 +11,9 @@ final class Store
     private PDO $db;
     private Collect $collect;
 
-    public function __construct(string $database, private string $treasury, private bool $test)
+    public function __construct(string $database, private string $treasury, private bool $test, private bool $enabled = true)
     {
-        if (!Collect::valid_treasury($treasury) || !str_starts_with($database, '/') || !is_file($database)) {
+        if (($enabled && !Collect::valid_treasury($treasury)) || !str_starts_with($database, '/') || !is_file($database)) {
             throw new RuntimeException('Pre-create a private SQLite file and set a valid treasury');
         }
         $this->db = new PDO('sqlite:'.$database, null, null, [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);
@@ -33,9 +33,9 @@ final class Store
         }
         $data = json_decode($row['payload'], true, 32, JSON_THROW_ON_ERROR);
         $i = $data['invoice'];
-        if ($i['chain'] !== $this->collect->chain || $i['treasury'] !== $this->treasury
+        if (!in_array($i['chain'], [56, 78756], true) || !Collect::valid_treasury($i['treasury'])
             || $i['amount'] !== $data['quote']['amount']
-            || ($this->test && $row['state'] === 'paid')
+            || !in_array($row['state'], ['pending','confirming','expired','review',$i['chain']===78756?'simulated':'paid'], true)
             || $i['id'] !== $row['ref'] || $data['terms']['transactionId'] !== $row['txn']) {
             throw new RuntimeException('Order configuration changed');
         }
@@ -44,6 +44,9 @@ final class Store
 
     public function order(array $terms): array
     {
+        if (!$this->enabled) {
+            throw new RuntimeException('Gateway disabled');
+        }
         $txn = $terms['transactionId'];
         $order = $this->lookup('txn', $txn);
         if ($order !== null) {
@@ -56,8 +59,8 @@ final class Store
         $invoice = $this->collect->create($this->treasury, bin2hex(random_bytes(16)), $quote['amount']);
         $key = bin2hex(random_bytes(24));
         $payload = json_encode(compact('terms','quote','invoice'), JSON_THROW_ON_ERROR);
-        $insert = $this->db->prepare("INSERT INTO sp_orders(txn,secret,ref,payload,state) VALUES (?,?,?,?,'pending')");
-        $insert->execute([$txn,$key,$invoice['id'],$payload]);
+        $insert = $this->db->prepare("INSERT INTO sp_orders(txn,secret,ref,payload,state) VALUES (?,?,?,?,?)");
+        $insert->execute([$txn,$key,$invoice['id'],$payload,empty($invoice['observed'])?'pending':'confirming']);
         return $this->lookup('txn', $txn);
     }
 
@@ -66,12 +69,19 @@ final class Store
         if (!in_array($order['state'], ['pending','confirming'], true)) {
             return $order['state'];
         }
-        $state = $this->collect->check($order['invoice']);
-        if (!in_array($state, ['pending','confirming','expired','review',$this->test?'simulated':'paid'], true)) {
+        $test = $order['invoice']['chain'] === 78756;
+        $state = (new Collect($test))->check($order['invoice'], function () use ($order) {
+            $record = $this->db->prepare("UPDATE sp_orders SET state='confirming' WHERE secret=? AND state='pending'");
+            $record->execute([$order['key']]);
+        });
+        if (!in_array($state, ['pending','confirming','expired','review',$test?'simulated':'paid'], true)) {
             throw new RuntimeException('Inconsistent state');
         }
-        $update = $this->db->prepare("UPDATE sp_orders SET state=?, checked=? WHERE secret=? AND state IN ('pending','confirming')");
-        $update->execute([$state,time(),$order['key']]);
+        $update = $this->db->prepare("UPDATE sp_orders SET state=CASE
+            WHEN state='confirming' AND ?='pending' THEN 'confirming'
+            WHEN state='confirming' AND ?='expired' THEN 'review' ELSE ? END,
+            checked=? WHERE secret=? AND state IN ('pending','confirming')");
+        $update->execute([$state,$state,$state,time(),$order['key']]);
         return $this->lookup('secret', $order['key'])['state'];
     }
 
@@ -91,12 +101,17 @@ final class Store
         if (!$order) {
             throw new RuntimeException('Unknown order');
         }
-        $state = $order['checked'] > time()-4 ? $order['state'] : $this->status($order);
+        $state = $this->status($order);
         $i = $order['invoice'];
+        $test = $i['chain'] === 78756;
+        if ($state === 'pending' && (!$this->enabled || $test !== $this->test
+            || strtolower($this->treasury) !== strtolower($i['treasury']))) {
+            $state = 'unavailable';
+        }
         return [
-            'invoice'=>['id'=>$i['id'],'amount'=>$i['amount'],'address'=>$i['wallet'],'chainId'=>$i['chain'],
-                'expiresAt'=>$i['expires']*1000,'symbol'=>$this->test?'USDSP':'USDT',
-                'token'=>$this->test?'0x0000000000000000000000000000000000000000':'0x55d398326f99059fF775485246999027B3197955'],
+            'invoice'=>['id'=>$i['id'],'amount'=>$i['amount'],'address'=>$state==='pending'?$i['wallet']:null,'chainId'=>$i['chain'],
+                'expiresAt'=>$i['expires']*1000,'symbol'=>$test?'USDSP':'USDT',
+                'token'=>$test?'0x0000000000000000000000000000000000000000':'0x55d398326f99059fF775485246999027B3197955'],
             'state'=>$state === 'simulated'?'test_paid':$state, 'rate'=>$order['quote']['label'],
         ];
     }

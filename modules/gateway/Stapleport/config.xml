@@ -3,7 +3,7 @@
   <info>
     <type>gateway</type>
     <name>Stapleport Collect</name>
-    <version>1.0.0</version>
+    <version>1.0.3</version>
     <minVersion>6.8.7</minVersion>
     <creator>ZWJKFLC</creator>
     <description>Accept USDT on BNB Smart Chain with a separate test checkout.</description>

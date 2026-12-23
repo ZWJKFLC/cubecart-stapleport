@@ -9,6 +9,7 @@ let zh = navigator.language.startsWith("zh")
 const t = (en,cn) => zh ? cn : en
 let a, account, busy=false, polling=false, submitted=false, state='loading', rate='', issue=''
 const statusPath = '?sp_status='+new URLSearchParams(location.search).get('sp_checkout')
+let expectedAddress, qrImage, refreshed=0, generation=0, reserved=false
 const lock = ()=>'collect:sent:'+a.id
 function link(el,hash) {
   if (!validHash(hash)) return
@@ -19,11 +20,22 @@ function remaining() {
   if (!a) return
   const s=Math.max(0,Math.ceil((a.expiresAt-Date.now())/1000))
   put('time',['pending','confirming','unavailable'].includes(state) ? [Math.floor(s/60),s%60].map(v=>String(v).padStart(2,'0')).join(':') : '')
-  if (!s && state==='pending') { state='expired'; draw() }
+  if (state==='pending' && (!s || Date.now()-refreshed>=10000)) {
+    state=s?'unavailable':'expired'
+    draw()
+  }
 }
 function draw() {
   const test = !a || isTest(a)
-  const active = !!a && state==='pending' && !submitted
+  const active = !!a?.address && state==='pending' && !submitted && !busy && !document.hidden
+  put('address',active?a.address:'')
+  if (active) {
+    if (!$('qr').hasAttribute('src')) $('qr').src=qrImage
+    $('scan').href=explorer(a)+'/address/'+a.address
+  } else {
+    $('qr').removeAttribute('src')
+    $('scan').removeAttribute('href')
+  }
   document.documentElement.lang=zh?'zh':'en'
   put('language',zh?'English':'中文')
   put('network',!a?'Collect':test?'Stapleport Testnet · 78756':'BNB Smart Chain Mainnet · 56')
@@ -44,7 +56,7 @@ function draw() {
   put('connect',account?account.slice(0,6)+'…'+account.slice(-4):t('Connect wallet','连接钱包'))
   show('send',Boolean(account))
   put('send',t('Switch & pay','切换网络并付款'))
-  show('faucet',test)
+  show('faucet',test && !!a?.address && state==='pending' && !submitted)
   put('faucetLabel',t('Get free coins for a wallet','输入钱包地址领取测试币'))
   put('claim',t('Request test USDSP','领取测试 USDSP'))
   put('funded',t('Faucet transaction ↗','查看领币交易 ↗'))
@@ -64,23 +76,28 @@ function draw() {
   for (const b of document.querySelectorAll('button:not(#language)')) b.disabled=busy || state==='loading'
   remaining()
 }
-async function mount(invoice) {
-  validate(invoice)
-  const src=await QRCode.toDataURL(invoice.address,{margin:4,width:296})
+async function check() {
+  const ticket=generation
+  assert(/^.sp_status=[a-f0-9]{48}$/.test(statusPath))
+  const data=await request('?_g=rm&type=gateway&module=Stapleport&cmd=process&'+statusPath.slice(1))
+  const invoice=data.invoice
+  assert(['pending','confirming','unavailable','test_paid','paid','expired','review'].includes(data.state))
+  if (a) assert(JSON.stringify({...a,address:null})===JSON.stringify({...invoice,address:null}))
+  if (data.state==='pending') {
+    validate(invoice)
+    assert(!expectedAddress || expectedAddress===invoice.address)
+    if (!expectedAddress) {
+      qrImage=await QRCode.toDataURL(invoice.address,{margin:4,width:296})
+      expectedAddress=invoice.address
+    }
+  } else assert(invoice.address===null)
+  assert(ticket===generation && !document.hidden)
   a=invoice
-  $('qr').src=src
-  put('address',a.address)
-  $('scan').href=explorer(a)+'/address/'+a.address
   const saved=localStorage.getItem(lock())
   submitted=!!saved
   link('receipt',saved)
-}
-async function check() {
-  assert(/^.sp_status=[a-f0-9]{48}$/.test(statusPath))
-  const data=await request('?_g=rm&type=gateway&module=Stapleport&cmd=process&'+statusPath.slice(1))
-  if (!a) await mount(data.invoice)
+  refreshed=Date.now()
   rate=data.rate.replace(/ · (\d{4}-\d{2}-\d{2})$/, '\n$1')
-  assert(JSON.stringify(a)===JSON.stringify(data.invoice))
   if (data.state==='paid' && !isTest(a)) {
     $('back').href='?_a=complete'
     show('back')
@@ -88,29 +105,40 @@ async function check() {
   return data.state
 }
 async function poll() {
-  if (polling || busy || ['paid','test_paid','expired','review'].includes(state)) return
-  polling=true
-  try { state=await check(); if (state!=='pending') issue='' }
+  if (polling || document.hidden || busy || ['paid','test_paid','expired','review'].includes(state)) return
+  polling=check()
+  try { state=await polling; if (state!=='pending') issue='' }
   catch {state='unavailable'}
   finally {polling=false; draw()}
 }
-async function protect() {
-  assert(!submitted && !localStorage.getItem(lock()))
+async function preflight() {
+  const ticket=generation
+  if (polling) await polling
+  assert(!submitted && !localStorage.getItem(lock()) && state==='pending')
+  state='unavailable'
   state=await check()
-  assert(state==='pending' && Date.now()+15000<a.expiresAt && !localStorage.getItem(lock()))
-  localStorage.setItem(lock(),'waiting')
-  submitted=true
-  draw()
+  assert(ticket===generation && !document.hidden && state==='pending' && Date.now()+15000<a.expiresAt && !localStorage.getItem(lock()))
+}
+async function protect() {
+  const reserve=async()=>{
+    await preflight()
+    localStorage.setItem(lock(),'waiting')
+    submitted=reserved=true
+    draw()
+  }
+  if (navigator.locks) await navigator.locks.request(lock(),reserve)
+  else await reserve()
 }
 function action(id,fn) {
   $(id).onclick=async()=>{
-    if (busy) return
+    if (busy || document.hidden || !a?.address || state!=='pending' || submitted) return
+    reserved=false
     busy=true
     issue=t('Working…','处理中…')
     draw()
     try { await fn(); issue='' }
     catch(e) {
-      if (e.code===4001 && id==='send' && submitted && localStorage.getItem(lock())==='waiting') {
+      if (e.code===4001 && id==='send' && reserved && localStorage.getItem(lock())==='waiting') {
         localStorage.removeItem(lock())
         submitted=false
       }
@@ -128,6 +156,7 @@ action('connect',async()=>{
 })
 action('claim',async()=>link('funded',await claim(a,$('target').value.trim())))
 action('copy',async()=>{
+  await preflight()
   await navigator.clipboard.writeText(a.address)
   setTimeout(()=>put('copy',t('Copied','已复制')),0)
   setTimeout(draw,1800)
@@ -138,6 +167,17 @@ for (const name of ['auto','send']) action(name,async()=>{
   link('receipt',tx)
 })
 async function init(){
+  const invalidate=()=>{
+    generation++
+    if (state==='pending') state='unavailable'
+    draw()
+  }
+  window.addEventListener('storage',e=>{
+    if (a && (e.key===null || e.key===lock())) {invalidate(); poll()}
+  })
+  window.addEventListener('pagehide',invalidate)
+  window.addEventListener('pageshow',e=>{if (e.persisted) poll()})
+  document.addEventListener('visibilitychange',()=>document.hidden?invalidate():poll())
   draw()
   await poll()
   setInterval(remaining,1000)

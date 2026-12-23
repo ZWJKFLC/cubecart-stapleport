@@ -27,14 +27,17 @@ class Gateway
         exit('Stapleport checkout unavailable. Contact the shop before retrying a payment.');
     }
 
-    private function store(): Store
+    private function store(bool $creating = false): Store
     {
         $path = realpath((string)getenv('SP_DB'));
-        if (empty($this->module['status']) || !$path || str_starts_with($path, realpath(CC_ROOT_DIR).'/')
+        $wallet = (string)getenv('SP_TREASURY');
+        $enabled = !empty($this->module['status']) && in_array($this->module['mode'] ?? '', ['test', 'live'], true)
+            && \Stapleport\CubeCart\Collect::valid_treasury($wallet);
+        if (($creating && !$enabled) || !$path || str_starts_with($path, realpath(CC_ROOT_DIR).'/')
             || str_starts_with($path, realpath($_SERVER['DOCUMENT_ROOT']).'/')) {
             $this->reject();
         }
-        return new Store($path, (string)getenv('SP_TREASURY'), $this->test);
+        return new Store($path, $wallet, $this->test, $enabled);
     }
 
     private function summary(string $id): array
@@ -59,7 +62,7 @@ class Gateway
     public function transfer(): never
     {
         try {
-            $store = $this->store();
+            $store = $this->store(true);
             $row = $this->summary((string)($this->basket['cart_order_id'] ?? ''));
             $customer = $this->basket['customer'] ?? [];
             $owner = (int)($GLOBALS['user']->getId() ?: ($customer['customer_id'] ?? 0));
@@ -128,8 +131,10 @@ class Gateway
     private function verify(Store $store, array $order): array
     {
         $data = $store->view($order['key']);
-        if (!$this->test && $data['state'] === 'paid') {
+        if ($data['state'] === 'paid') {
             $this->settle($order);
+        } else {
+            $this->validateOrder($order);
         }
         return $data;
     }
@@ -156,7 +161,7 @@ class Gateway
         $table = $GLOBALS['config']->get('config','dbprefix').'CubeCart_order_summary';
         $log = ['order_id'=>$terms['transactionId'],'gateway'=>'Stapleport','trans_id'=>$order['invoice']['id'],
             'amount'=>$terms['total'],'customer_id'=>$terms['customer'],'status'=>'Success'];
-        if ($this->test || $order['invoice']['chain'] !== 56 || !$db->misc('START TRANSACTION',false)) {
+        if ($order['invoice']['chain'] !== 56 || !$db->misc('START TRANSACTION',false)) {
             throw new RuntimeException('Cannot start settlement');
         }
         try {

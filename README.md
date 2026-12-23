@@ -2,6 +2,12 @@
 
 Accept USDT on BNB Smart Chain for USD orders. Customers can scan the unique payment address, copy it or connect a browser wallet. Checkout runs on your store in English or Chinese. Free test payments on Stapleport Testnet never mark orders paid.
 
+## Upgrade to 1.0.3
+
+Back up the shop and payment records. Keep the original private SQLite file. To reconcile an older order after moving databases, run the CLI with SP_DB pointing to the original file. Replace the plugin files together, clear any page cache and have buyers close old payment tabs. Reopen the original checkout to check a transfer. A changed receiving wallet or network hides the old address. The original invoice can still be verified against its saved settings. Previously verified live payments may still trigger processing. Test payments never trigger processing.
+
+If verification fails or either service sees funds, the checkout hides payment details. Do not resend or pay the difference. Check the original order, Collect and the blockchain before retrying. If the checkout expires after funds were observed, review the transfer manually.
+
 ## Install
 
 Tested on CubeCart 6.8.7 with 64-bit PHP 8.3.27, cURL, PDO SQLite and MariaDB. Use HTTPS, transactional InnoDB order and transaction tables, and USD for both the store and checkout. The gateway accepts positive totals without store credit. One USD is quoted as one USDT in live mode.
@@ -42,3 +48,7 @@ A [1.03 USDSP browser payment](https://blockscan-test.stapleport.com/tx/0x730e52
 To rebuild the bundled page, run `npm ci && npm test && npm run build` in `ui/`. Package the `Stapleport/` directory from `modules/gateway/`. See LICENSE and THIRD_PARTY.txt.
 
 Need help with setup or a test payment? Use `/ask` in [Collect support on Discord](https://discord.gg/R2mCNM9GgT). Keep keys, checkout links and customer details private.
+
+### Offline regression tests
+
+Use the source repository for these tests. Run `php tests/checkout.php` and `php tests/host.php` with PDO SQLite. The host tests use a simulated shop. The tests simulate both payment services. With playwright-core and Chrome installed, run `BROWSER_BIN=/path/to/chrome node tests/browser.cjs` to exercise the bundled checkout with mocked responses.
