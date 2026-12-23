@@ -57,7 +57,7 @@ final class Collect
         curl_setopt_array($handle, [
             CURLOPT_CONNECTTIMEOUT => 3, CURLOPT_TIMEOUT => 8, CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_HTTPHEADER => ['Accept: application/json', 'Content-Type: application/json'],
-            CURLOPT_USERAGENT => 'Stapleport-Collect-CubeCart/1.0.3',
+            CURLOPT_USERAGENT => 'Stapleport-Collect-CubeCart/1.0.4',
             CURLOPT_WRITEFUNCTION => static function ($handle, string $chunk) use (&$buffer): int {
                 if (strlen($buffer) + strlen($chunk) > 1048576) {
                     return 0;
@@ -271,13 +271,13 @@ final class Collect
         return $invoice + ['block' => $snap['block'], 'hash' => $snap['hash']];
     }
 
-    public function check(array $invoice, ?callable $observe = null): string
+    public function check(array $invoice, ?callable $observe = null, bool $renew = false): string
     {
         $id = $invoice['id'] ?? '';
         self::ensure(is_string($id) && preg_match('/^[a-zA-Z0-9_-]{4,40}$/D', $id) === 1);
         $baseline = self::integer($invoice['baseline'] ?? null);
         try {
-            $order = $this->request(self::API . 'orders/' . $id)['order'] ?? [];
+            $order = $this->request(self::API . 'orders/' . $id . '?fresh=1')['order'] ?? [];
         } catch (\Throwable $error) {
             $order = [];
         }
@@ -301,6 +301,10 @@ final class Collect
         $target = self::add($baseline, self::due($terms['amount']));
         $received = $snap['received'];
         $late = max(time(), $snap['timestamp']) >= $terms['expires'];
+        if ($renew) {
+            self::ensure($status === 'expired' && $snap['timestamp'] >= $terms['expires'] + 120
+                && time() >= $terms['expires'] + 120 && $snap['timestamp'] >= time() - 90);
+        }
         if ($status === 'expired' && !isset($order['live_received'])) {
             self::ensure($late);
             return $received === $baseline ? 'expired' : 'review';

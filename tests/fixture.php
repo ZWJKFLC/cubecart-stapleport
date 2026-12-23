@@ -90,7 +90,7 @@ function curl_exec(object $handle): bool
                 verify($handle->body['treasury'] === $order['treasury'] && $handle->body['chain_id'] === $order['chain_id'], 'order binding');
                 $order['channel'] = $handle->body['channel'];
             } elseif ($hook) {
-                $hook();
+                $hook($handle->url);
             }
             $reply['order'] = $order;
         }

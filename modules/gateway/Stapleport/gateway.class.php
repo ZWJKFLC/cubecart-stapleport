@@ -139,18 +139,92 @@ class Gateway
         return $data;
     }
 
-    public function reconcile(string $id): string
+    private function operator(string $action): string
     {
         if (PHP_SAPI !== 'cli') {
             $this->reject();
         }
+        return $action.':'.(function_exists('posix_geteuid') ? posix_geteuid() : 'cli');
+    }
+
+    private function checkSaved(Store $store, string $id, string $ref, string $actor): string
+    {
+        $store->record($ref, 'checking', $actor);
+        try {
+            $order = $store->byTransaction($id);
+            if (!$order || $order['invoice']['id'] !== $ref) {
+                throw new RuntimeException('Reference changed');
+            }
+            try {
+                $this->validateOrder($order);
+            } catch (Throwable $error) {
+                $store->status($order, true);
+                $store->record($ref, 'host_changed', $actor);
+                throw $error;
+            }
+            $state = $this->verify($store,$order)['state'];
+            $store->record($ref, $state === 'paid' ? 'settled' : $state, $actor);
+            return $state;
+        } catch (Throwable $error) {
+            $store->failed($ref);
+            throw $error;
+        }
+    }
+
+    public function reconcile(string $id): string
+    {
+        $actor = $this->operator('manual');
         $store = $this->store();
         $order = $store->byTransaction($id);
         if (!$order) {
             $this->reject();
         }
-        $this->validateOrder($order);
-        return $this->verify($store,$order)['state'];
+        return $this->checkSaved($store, $id, $order['invoice']['id'], $actor);
+    }
+
+    public function scan(int $limit): iterable
+    {
+        $actor = $this->operator('scan');
+        $store = $this->store();
+        $guard = fopen(realpath((string)getenv('SP_DB')).'.scan.lock', 'c');
+        if (!$guard || !flock($guard, LOCK_EX | LOCK_NB)) {
+            throw new RuntimeException('Scan already running or lock unavailable');
+        }
+        try {
+            foreach ($store->scheduled($limit) as $id=>$ref) {
+                try {
+                    $state = $this->checkSaved($store, (string)$id, $ref, $actor);
+                } catch (Throwable $error) {
+                    $state = 'check_failed';
+                }
+                yield ['txn'=>(string)$id, 'state'=>$state];
+            }
+        } finally {
+            fclose($guard);
+        }
+    }
+
+    public function issues(): iterable
+    {
+        $this->operator('issues');
+        yield from $this->store()->issues();
+    }
+
+    public function renew(string $id): void
+    {
+        $actor = $this->operator('renew');
+        $store = $this->store(true);
+        $order = $store->byTransaction($id);
+        if (!$order) {
+            $this->reject();
+        }
+        $ref = $order['invoice']['id'];
+        try {
+            $store->retire($order, $actor, fn()=>$this->validateOrder($order));
+        } catch (Throwable $error) {
+            $store->record($ref, 'renewal_refused', $actor);
+            throw $error;
+        }
     }
 
     private function settle(array $order): void

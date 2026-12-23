@@ -9,7 +9,7 @@ let zh = navigator.language.startsWith("zh")
 const t = (en,cn) => zh ? cn : en
 let a, account, busy=false, polling=false, submitted=false, state='loading', rate='', issue=''
 const statusPath = '?sp_status='+new URLSearchParams(location.search).get('sp_checkout')
-let expectedAddress, qrImage, refreshed=0, generation=0, reserved=false
+let expectedAddress, qrImage, refreshed=0, generation=0
 const lock = ()=>'collect:sent:'+a.id
 function link(el,hash) {
   if (!validHash(hash)) return
@@ -51,7 +51,8 @@ function draw() {
   }
   put('state',labels[state])
   show('active',active)
-  show('auto',active && test && Number(a.amount)<100)
+  show('connect',!!navigator.locks)
+  show('auto',!!navigator.locks && active && test && Number(a.amount)<100)
   put('auto',t('Pay with free coins · no wallet','免钱包支付测试币'))
   put('connect',account?account.slice(0,6)+'…'+account.slice(-4):t('Connect wallet','连接钱包'))
   show('send',Boolean(account))
@@ -65,7 +66,7 @@ function draw() {
   put('scan',t('Explorer ↗','浏览器 ↗'))
   put('receipt',t('View transaction ↗','查看交易 ↗'))
   put('back',t('Return to shop','返回商户'))
-  put('warning',t('Stop if your wallet shows a security warning. Never share a recovery phrase.','如钱包出现安全警告，请停止操作。不要提供助记词。'))
+  put('warning',!navigator.locks?t('Use one tab only. Wallet submission requires a browser with Web Locks.','请只打开一个页面。钱包付款需要支持 Web Locks 的浏览器。'):t('Stop if your wallet shows a security warning. Never share a recovery phrase.','如钱包出现安全警告，请停止操作。不要提供助记词。'))
   const done=['paid','test_paid','review','expired'].includes(state)
   const paid=['paid','test_paid'].includes(state)
   show('done',done)
@@ -119,34 +120,52 @@ async function preflight() {
   state=await check()
   assert(ticket===generation && !document.hidden && state==='pending' && Date.now()+15000<a.expiresAt && !localStorage.getItem(lock()))
 }
-async function protect() {
-  const reserve=async()=>{
-    await preflight()
-    localStorage.setItem(lock(),'waiting')
-    submitted=reserved=true
-    draw()
-  }
-  if (navigator.locks) await navigator.locks.request(lock(),reserve)
-  else await reserve()
+async function pay(name) {
+  const ticket=generation
+  const key=lock()
+  await navigator.locks.request(key,{ifAvailable:true},async held=>{
+    assert(held && !localStorage.getItem(key) && ticket===generation)
+    const marker='waiting:'+crypto.randomUUID()
+    const protect=async()=>{
+      await preflight()
+      return ()=>{
+        assert(ticket===generation && !document.hidden && state==='pending' && Date.now()-refreshed<10000
+          && Date.now()+15000<a.expiresAt && !localStorage.getItem(key))
+        localStorage.setItem(key,marker)
+        submitted=true
+      }
+    }
+    try {
+      const tx=await (name==='auto'?automatic(a,protect):send(a,window.ethereum,account,protect))
+      localStorage.setItem(key,tx)
+      link('receipt',tx)
+    } catch(e) {
+      const hash=[e?.transactionHash,e?.hash,e?.data?.txHash,e?.data?.transactionHash].find(validHash)
+      if (hash && localStorage.getItem(key)===marker) {
+        localStorage.setItem(key,hash)
+        link('receipt',hash)
+      } else if (name==='send' && e?.code===4001 && localStorage.getItem(key)===marker) {
+        localStorage.removeItem(key)
+        submitted=false
+      }
+      throw e
+    }
+  })
 }
 function action(id,fn) {
   $(id).onclick=async()=>{
     if (busy || document.hidden || !a?.address || state!=='pending' || submitted) return
-    reserved=false
     busy=true
     issue=t('Working…','处理中…')
     draw()
     try { await fn(); issue='' }
     catch(e) {
-      if (e.code===4001 && id==='send' && reserved && localStorage.getItem(lock())==='waiting') {
-        localStorage.removeItem(lock())
-        submitted=false
-      }
+      if (['send','auto'].includes(id) && state==='pending') state='unavailable'
       issue=submitted?t('Check the transaction before retrying.','请先核对交易，勿重复支付。'):
         id==='connect'?t('Open in an EVM wallet browser and approve connection.','请使用支持 EVM 的钱包浏览器并授权连接。'):
         t('Could not complete. Check wallet, address, network or faucet limits.','未能完成，请核对钱包、地址、网络或水龙头限额。')
     }
-    finally {busy=false;draw()}
+    finally {busy=false;draw(); if (state==='unavailable') poll()}
   }
 }
 $('language').onclick=()=>{zh=!zh;draw()}
@@ -161,11 +180,7 @@ action('copy',async()=>{
   setTimeout(()=>put('copy',t('Copied','已复制')),0)
   setTimeout(draw,1800)
 })
-for (const name of ['auto','send']) action(name,async()=>{
-  const tx=await (name==='auto'?automatic(a,protect):send(a,window.ethereum,account,protect))
-  localStorage.setItem(lock(),tx)
-  link('receipt',tx)
-})
+for (const name of ['auto','send']) action(name,()=>pay(name))
 async function init(){
   const invalidate=()=>{
     generation++

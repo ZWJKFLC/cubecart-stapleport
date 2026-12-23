@@ -20,6 +20,11 @@ final class Store
         $this->db->exec('CREATE TABLE IF NOT EXISTS sp_orders (
             txn TEXT PRIMARY KEY NOT NULL, secret TEXT UNIQUE NOT NULL, ref TEXT UNIQUE NOT NULL,
             payload TEXT NOT NULL, state TEXT NOT NULL, checked INTEGER NOT NULL DEFAULT 0)');
+        $this->db->exec('CREATE TABLE IF NOT EXISTS sp_checks (
+            ref TEXT PRIMARY KEY NOT NULL, attempted INTEGER NOT NULL, outcome TEXT NOT NULL, actor TEXT NOT NULL)');
+        $this->db->exec('CREATE TABLE IF NOT EXISTS sp_history (
+            ref TEXT PRIMARY KEY NOT NULL, txn TEXT NOT NULL, payload TEXT NOT NULL, retired INTEGER NOT NULL, actor TEXT NOT NULL)');
+        $this->db->exec('CREATE INDEX IF NOT EXISTS sp_retired_orders ON sp_history(txn)');
         $this->collect = new Collect($test);
     }
 
@@ -55,6 +60,17 @@ final class Store
             }
             return $order;
         }
+        $history = $this->db->prepare('SELECT payload FROM sp_history WHERE txn=? ORDER BY rowid DESC LIMIT 1');
+        $history->execute([$txn]);
+        if (($saved = $history->fetchColumn()) !== false) {
+            $previous = json_decode($saved, true, 32, JSON_THROW_ON_ERROR);
+            $sameOrder = static fn(array $data) => array_diff_key($data, ['session'=>true]);
+            if ($sameOrder($previous['terms']) !== $sameOrder($terms)
+                || $previous['invoice']['chain'] !== $this->collect->chain
+                || strtolower($previous['invoice']['treasury']) !== strtolower($this->treasury)) {
+                throw new RuntimeException('Renewal terms changed');
+            }
+        }
         $quote = Quote::fetch($terms['currency'], $terms['total']);
         $invoice = $this->collect->create($this->treasury, bin2hex(random_bytes(16)), $quote['amount']);
         $key = bin2hex(random_bytes(24));
@@ -64,7 +80,7 @@ final class Store
         return $this->lookup('txn', $txn);
     }
 
-    public function status(array $order): string
+    public function status(array $order, bool $changed = false): string
     {
         if (!in_array($order['state'], ['pending','confirming'], true)) {
             return $order['state'];
@@ -77,12 +93,93 @@ final class Store
         if (!in_array($state, ['pending','confirming','expired','review',$test?'simulated':'paid'], true)) {
             throw new RuntimeException('Inconsistent state');
         }
+        if ($changed && in_array($state, ['paid','simulated','confirming'], true)) {
+            $state = 'review';
+        }
         $update = $this->db->prepare("UPDATE sp_orders SET state=CASE
             WHEN state='confirming' AND ?='pending' THEN 'confirming'
             WHEN state='confirming' AND ?='expired' THEN 'review' ELSE ? END,
             checked=? WHERE secret=? AND state IN ('pending','confirming')");
         $update->execute([$state,$state,$state,time(),$order['key']]);
         return $this->lookup('secret', $order['key'])['state'];
+    }
+
+    public function scheduled(int $limit): array
+    {
+        if ($limit < 1 || $limit > 100) {
+            throw new RuntimeException('Use a batch size from 1 to 100');
+        }
+        $now = time();
+        $select = "SELECT o.txn, o.ref FROM sp_orders o LEFT JOIN sp_checks c ON c.ref=o.ref
+            WHERE (o.state IN ('pending','confirming') OR (o.state='paid' AND COALESCE(c.outcome,'') <> 'settled'))
+            AND COALESCE(c.attempted,0) <= ".($now-20);
+        $order = ' ORDER BY COALESCE(c.attempted,0),o.rowid LIMIT ';
+        $urgent = " AND (o.state='paid' OR (CASE WHEN json_valid(o.payload)
+            THEN json_extract(o.payload,'$.invoice.expires') END BETWEEN ".($now-60).' AND '.($now+120).'))';
+        $rows = $this->db->query($select.$urgent.$order.intdiv($limit,2))->fetchAll(PDO::FETCH_KEY_PAIR);
+        $rows += $this->db->query($select.$order.$limit)->fetchAll(PDO::FETCH_KEY_PAIR);
+        return array_slice($rows, 0, $limit, true);
+    }
+
+    public function record(string $ref, string $outcome, string $actor): void
+    {
+        $statement = $this->db->prepare("INSERT INTO sp_checks VALUES(?,?,?,?)
+            ON CONFLICT(ref) DO UPDATE SET attempted=excluded.attempted, outcome=excluded.outcome, actor=excluded.actor
+            WHERE sp_checks.outcome <> 'settled'");
+        $statement->execute([$ref,time(),$outcome,$actor]);
+    }
+
+    public function failed(string $ref): void
+    {
+        $statement = $this->db->prepare("UPDATE sp_checks SET outcome='check_failed' WHERE ref=? AND outcome='checking'");
+        $statement->execute([$ref]);
+    }
+
+    public function issues(): iterable
+    {
+        $statement = $this->db->query("SELECT o.txn, o.state, o.checked, c.attempted, c.outcome, c.actor
+            FROM sp_orders o LEFT JOIN sp_checks c ON c.ref=o.ref
+            WHERE o.state IN ('pending','confirming','review','expired')
+            OR (o.state='paid' AND COALESCE(c.outcome,'') <> 'settled')
+            UNION ALL SELECT txn, 'retired', retired, retired, 'renewal', actor FROM sp_history
+            ORDER BY attempted, txn");
+        while ($row = $statement->fetch(PDO::FETCH_ASSOC)) {
+            yield $row;
+        }
+    }
+
+    public function retire(array $order, string $actor, callable $validate): void
+    {
+        if (!$this->enabled || $order['state'] !== 'expired' || $this->collect->chain !== $order['invoice']['chain']
+            || strtolower($this->treasury) !== strtolower($order['invoice']['treasury'])) {
+            throw new RuntimeException('Cannot renew');
+        }
+        $invoice = $order['invoice'];
+        $validate();
+        $observe = function () use ($order) {
+            $statement = $this->db->prepare("UPDATE sp_orders SET state='review' WHERE secret=? AND state='expired'");
+            $statement->execute([$order['key']]);
+        };
+        $state = (new Collect($invoice['chain']===78756))->check($invoice, $observe, true);
+        if ($state !== 'expired') {
+            $observe();
+            throw new RuntimeException('Check transfers manually');
+        }
+        $validate();
+        $this->db->beginTransaction();
+        try {
+            $statement = $this->db->prepare("INSERT INTO sp_history
+                SELECT ref,txn,payload,?,? FROM sp_orders WHERE secret=? AND state='expired'");
+            $statement->execute([time(),$actor,$order['key']]);
+            if ($statement->rowCount() !== 1) {
+                throw new RuntimeException('Order changed');
+            }
+            $this->db->prepare('DELETE FROM sp_orders WHERE secret=?')->execute([$order['key']]);
+            $this->db->commit();
+        } catch (\Throwable $error) {
+            $this->db->rollBack();
+            throw $error;
+        }
     }
 
     public function byTransaction(string $id): ?array

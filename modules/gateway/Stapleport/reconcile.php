@@ -2,8 +2,15 @@
 declare(strict_types=1);
 
 PHP_SAPI === 'cli' or exit;
-if ($argc !== 2 || !preg_match('/^[a-zA-Z0-9-]{1,18}$/D',$argv[1])) {
-    fwrite(STDERR,"Supply one CubeCart cart_order_id.\n");
+$spAction = $argv[1] ?? '';
+$id = static fn(string $value): bool => preg_match('/^[a-zA-Z0-9][a-zA-Z0-9-]{0,17}$/D',$value) === 1;
+if (!match ($spAction) {
+    '--scan' => $argc === 2 || ($argc === 3 && preg_match('/^(?:[1-9][0-9]?|100)$/D',$argv[2])),
+    '--issues' => $argc === 2,
+    '--renew' => $argc === 3 && $id($argv[2]),
+    default => $argc === 2 && $id($spAction),
+}) {
+    fwrite(STDERR,"Usage: reconcile.php ORDER | --scan [1-100] | --issues | --renew ORDER\n");
     exit(2);
 }
 define('CC_CLI',true);
@@ -29,8 +36,24 @@ require __DIR__.'/gateway.class.php';
 
 try {
     $gateway = new Gateway($GLOBALS['config']->get('Stapleport'));
-    echo $gateway->reconcile($argv[1]), PHP_EOL;
+    if ($spAction === '--scan' || $spAction === '--issues') {
+        $errors = false;
+        $rows = $spAction === '--scan' ? $gateway->scan((int)($argv[2] ?? 20)) : $gateway->issues();
+        foreach ($rows as $row) {
+            echo json_encode($row, JSON_THROW_ON_ERROR), PHP_EOL;
+            if ($spAction === '--scan' && in_array($row['state'], ['check_failed','review','unavailable'], true)) {
+                $errors = true;
+            }
+        }
+        exit($errors ? 1 : 0);
+    }
+    if ($spAction === '--renew') {
+        $gateway->renew($argv[2]);
+        echo "Retired the expired attempt. Reopen the existing order in the shop.\n";
+    } else {
+        echo $gateway->reconcile($spAction), PHP_EOL;
+    }
 } catch (Throwable $error) {
-    fwrite(STDERR,"Cannot reconcile this order. Check settings, network and order details.\n");
+    fwrite(STDERR,"Reconciliation failed. Check the scan lock, settings, network and --issues report.\n");
     exit(1);
 }

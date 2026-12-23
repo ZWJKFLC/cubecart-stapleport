@@ -18,7 +18,7 @@
         </select>
       </div>
       <p>Use a USD store and USD checkout. Set SP_TREASURY to your public recipient address and SP_DB to a private SQLite file outside the web root. Use separate files for test and live payments.</p>
-      <p>Live payments are irreversible. Confirm the recipient and fees before enabling live mode. Verification runs while the customer keeps checkout open.</p>
+      <p>Live payments are irreversible. Confirm the recipient and fees before enabling live mode. Schedule reconcile.php --scan every minute to keep checking orders after customers leave. See README for recovery and monitoring.</p>
     </fieldset>
   </div>
   <div class="form_control">
